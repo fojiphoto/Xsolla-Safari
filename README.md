@@ -2,14 +2,14 @@
 
 ## Problem Summary
 
-Xsolla payment UI **Chrome/Edge pe kaam karta tha, Safari pe bilkul nahi khulta tha.**
+Xsolla payment UI **worked on Chrome/Edge but did not open at all on Safari.**
 
 ---
 
 ## Symptoms
 
-- Buy button dabane ke baad kuch nahi hota (Safari)
-- Console mein dikhta tha:
+- Nothing happened after pressing the Buy button (Safari only)
+- Console showed:
 
 ```
 HTML5 SDK USER – "Requesting Xsolla user token"
@@ -17,8 +17,8 @@ HTML5 SDK USER – "Received Xsolla user token response from portal"
 [Error] IndexOutOfRangeException: Index was outside the bounds of the array.
 ```
 
-- Token successfully milta tha lekin uske baad immediately crash
-- Koi Xsolla popup/lightbox kabhi nahi khulta
+- Token was received successfully but the app crashed immediately after
+- No Xsolla popup or lightbox ever appeared
 
 ---
 
@@ -28,46 +28,46 @@ HTML5 SDK USER – "Received Xsolla user token response from portal"
 
 **File:** `Assets/Xsolla/Core/Browser/Internal/XsollaWebBrowserLocalizationDataProvider.cs`
 
-Jab browser Safari detect hota hai, Xsolla ek alag code path leta hai:
+When Safari is detected, Xsolla takes a different code path than Chrome:
 
 ```
 Chrome/Firefox → OpenPayStationWidgetImmediately() → Inline lightbox ✅
 Safari         → ConfirmAndOpenPayStationPage()    → Localization CSV → window.open ❌
 ```
 
-`ConfirmAndOpenPayStationPage` ke andar localization code call hota tha:
+Inside `ConfirmAndOpenPayStationPage`, localization code was called:
 
 ```csharp
-// Step 1: Locale dhundo CSV mein
+// Step 1: Find locale in CSV
 private static int GetRowIndex(string data, string locale)
 {
-    // agar locale CSV mein nahi mila (e.g. "en-us", "ar", koi bhi unknown locale)
-    return -1;  // -1 return karta tha
+    // if locale is not found in the CSV (e.g. "en-us", "ar", any unknown locale)
+    return -1;  // returns -1
 }
 
-// Step 2: Cell value lo
+// Step 2: Get the cell value
 private static string GetCellText(string data, int rowIndex, int lineIndex)
 {
     var cells = ParseCsvLine(lines[lineIndex]);
 
-    // BUG: -1 < cells.Length = TRUE hota hai!
+    // BUG: -1 < cells.Length evaluates to TRUE!
     return rowIndex < cells.Length
         ? cells[rowIndex]  // cells[-1] → IndexOutOfRangeException CRASH 💥
         : null;
 }
 ```
 
-`rowIndex = -1` (locale not found), check `rowIndex < cells.Length` negative ke liye bhi `true` deta tha, `cells[-1]` = crash.
+`rowIndex = -1` (locale not found in CSV), but the check `rowIndex < cells.Length` also returns `true` for negative numbers, so `cells[-1]` caused the crash.
 
 ---
 
 ### Cause 2 — Safari Popup Blocking (secondary issue)
 
-Even agar crash fix ho jata, `ConfirmAndOpenPayStationPage` andar `window.open('_blank')` call karta hai.
+Even if the crash were fixed, `ConfirmAndOpenPayStationPage` calls `window.open('_blank')` to open the payment page in a new tab.
 
-**Problem:** CrazyGames game ek iframe ke andar run karta hai. Safari us iframe se `window.open()` block karta hai — popup blocker ya sandbox restriction ki wajah se.
+**Problem:** The CrazyGames game runs inside an iframe. Safari blocks `window.open()` calls from within iframes — either due to the popup blocker or iframe sandbox restrictions.
 
-Chrome/Firefox mein yeh kabhi nahi hota kyunki wo lightbox (inline iframe) use karte hain, new tab nahi.
+Chrome and Firefox are never affected by this because they use the inline lightbox (an iframe overlay), not a new tab.
 
 ---
 
@@ -77,13 +77,13 @@ Chrome/Firefox mein yeh kabhi nahi hota kyunki wo lightbox (inline iframe) use k
 
 **Method:** `StartXsollaPurchase()`
 
-**Change:** `iframeOnly = true` pass kiya `XsollaCatalog.Purchase` ko.
+**Change:** Pass `iframeOnly = true` to `XsollaCatalog.Purchase`.
 
 ```csharp
-// BEFORE: koi appearance pass nahi hoti thi
+// BEFORE: no appearance was passed
 XsollaCatalog.Purchase(sku, orderStatus => { ... }, error => { ... }, onBrowseClosed: info => { ... });
 
-// AFTER: iframeOnly = true force karta hai lightbox Safari pe bhi
+// AFTER: iframeOnly = true forces the lightbox on Safari as well
 var appearance = new Xsolla.Core.PlatformSpecificAppearance
 {
     WebGlAppearance = new Xsolla.Core.WebGlAppearance { iframeOnly = true }
@@ -94,11 +94,11 @@ XsollaCatalog.Purchase(
     orderStatus => { ... },
     error => { ... },
     onBrowseClosed: info => { ... },
-    platformSpecificAppearance: appearance  // ← yeh add kiya
+    platformSpecificAppearance: appearance  // ← this was added
 );
 ```
 
-**Effect:** `isForcedIframeOnly = true` → Safari bhi lightbox use karta hai, `ConfirmAndOpenPayStationPage` kabhi nahi chalta.
+**Effect:** `isForcedIframeOnly = true` → Safari now uses the lightbox too, `ConfirmAndOpenPayStationPage` is never called.
 
 ---
 
@@ -106,99 +106,105 @@ XsollaCatalog.Purchase(
 
 **Method:** `GetCellText()`
 
-**Change:** Negative `rowIndex` guard add kiya.
+**Change:** Added a guard for negative `rowIndex`.
 
 ```csharp
 // BEFORE (bug):
 return rowIndex < cells.Length
-    ? cells[rowIndex].Trim(...)   // cells[-1] crash karta tha
+    ? cells[rowIndex].Trim(...)   // cells[-1] crashed
     : null;
 
 // AFTER (fixed):
 return (rowIndex >= 0 && rowIndex < cells.Length)
-    ? cells[rowIndex].Trim(...)   // negative index safely handle hota hai
+    ? cells[rowIndex].Trim(...)   // negative index is now safely handled
     : null;
 ```
 
-**Effect:** Agar kabhi `iframeOnly` hata diya jaye, phir bhi crash nahi hoga.
+**Effect:** If `iframeOnly` is ever removed, the app will no longer crash even if the locale is missing from the CSV.
 
 ---
 
 ## How the Fix Works
 
 ```
-iframeOnly = true pass kiya
+iframeOnly = true is passed
         ↓
 XsollaWebBrowserHandlerWebGL.OpenPayStation()
         ↓
 isForcedIframeOnly = true
         ↓
-if (IsBrowserSafari() && !isForcedIframeOnly)  →  FALSE (skip)
+if (IsBrowserSafari() && !isForcedIframeOnly)  →  FALSE (skipped)
         ↓
 OpenPayStationWidgetImmediately()  →  Inline lightbox ✅
 ```
 
-Safari ab Chrome ki tarah same path leta hai. Koi `window.open`, koi localization CSV, koi crash nahi.
+Safari now takes the same path as Chrome. No `window.open`, no localization CSV, no crash.
 
 ---
 
-## Why Chrome Worked But Safari Didn't
+## Why Chrome Worked But Safari Did Not
 
-| | Chrome/Firefox | Safari |
+| | Chrome / Firefox | Safari |
 |---|---|---|
 | Code path | `OpenPayStationWidgetImmediately` | `ConfirmAndOpenPayStationPage` |
-| UI method | Inline iframe (lightbox) | `window.open('_blank')` |
+| UI method | Inline iframe (lightbox) | `window.open('_blank')` (new tab) |
 | Localization CSV | Never called | Called → crash |
-| Popup blocking | Not needed | Blocked by browser |
+| Popup blocking | Not needed | Blocked by browser inside iframe |
 
 ---
 
 ## If This Issue Comes Back
 
-### Check 1 — `iframeOnly` still set?
+### Check 1 — Is `iframeOnly` still set?
 
 ```csharp
 // CrazyGamesIntegration.cs → StartXsollaPurchase()
-// Yeh block hona chahiye:
+// This block must be present:
 var appearance = new Xsolla.Core.PlatformSpecificAppearance
 {
     WebGlAppearance = new Xsolla.Core.WebGlAppearance { iframeOnly = true }
 };
 ```
 
-Agar yeh nahi hai ya `iframeOnly = false` hai → add/fix karo.
+If it is missing or `iframeOnly = false` → add it back.
 
-### Check 2 — Crash console mein?
+---
 
-Agar `IndexOutOfRangeException` phir aaye:
+### Check 2 — Is the crash appearing in the console?
+
+If `IndexOutOfRangeException` appears again:
 
 ```csharp
 // XsollaWebBrowserLocalizationDataProvider.cs → GetCellText()
-// Yeh hona chahiye:
+// This must be present:
 return (rowIndex >= 0 && rowIndex < cells.Length)
     ? cells[rowIndex].Trim(...)
     : null;
 ```
 
-Agar sirf `rowIndex < cells.Length` hai (bina `>= 0` ke) → fix karo.
+If only `rowIndex < cells.Length` is there (without `>= 0`) → fix it.
 
-### Check 3 — Xsolla SDK update kiya?
+---
 
-Agar Xsolla SDK update kiya to `XsollaWebBrowserLocalizationDataProvider.cs` reset ho sakta hai.
-Dobara `rowIndex >= 0` check verify karo.
+### Check 3 — Was the Xsolla SDK updated?
 
-### Check 4 — Console flow verify karo
+If the Xsolla SDK was updated, `XsollaWebBrowserLocalizationDataProvider.cs` may have been reset to its original (buggy) version.
+Verify the `rowIndex >= 0` check is still present after any SDK upgrade.
 
-Sahi flow yeh dikhna chahiye:
+---
+
+### Check 4 — Verify the console flow
+
+The correct flow should show:
 
 ```
 [CrazyGames] [IAP 6/8] Xsolla token received
-[Xsolla] OpenPayStationWidget called          ← lightbox open
-[Xsolla] Payment status event: invoice        ← user ne payment start ki
+[Xsolla] OpenPayStationWidget called          ← lightbox opens
+[Xsolla] Payment status event: invoice        ← user started payment
 [Xsolla] Payment status event: done           ← success
 ```
 
-Agar token mile aur phir kuch nahi → crash check karo.
+If the token is received and then nothing happens → check for the crash.
 
 ---
 
@@ -207,10 +213,8 @@ Agar token mile aur phir kuch nahi → crash check karo.
 | File | Role |
 |---|---|
 | `Assets/Scripts/CrazyGamesIntegration/CrazyGamesIntegration.cs` | `PurchaseSku()` → `StartXsollaPurchase()` — main IAP flow |
-| `Assets/Xsolla/Core/Browser/XsollaWebBrowser.cs` | `OpenPurchaseUI()` — browser router |
+| `Assets/Xsolla/Core/Browser/XsollaWebBrowser.cs` | `OpenPurchaseUI()` — routes to the correct browser handler |
 | `Assets/Xsolla/Core/Browser/Internal/XsollaWebBrowserHandlerWebGL.cs` | `OpenPayStation()` — Safari vs Chrome path decision |
 | `Assets/Xsolla/Core/Browser/Internal/XsollaWebBrowserLocalizationDataProvider.cs` | Safari dialog text (CSV lookup) — bug was here |
-| `Assets/Xsolla/Core/Plugins/paystation.jslib` | JS bridge — lightbox open/close, CLOSE event |
+| `Assets/Xsolla/Core/Plugins/paystation.jslib` | JS bridge — lightbox open/close, CLOSE event handling |
 | `Assets/Plugins/WebGLUtils.jslib` | `SimulateCanvasTouch`, `FocusGameCanvas` |
-
----
